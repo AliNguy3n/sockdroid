@@ -1,0 +1,22 @@
+<LinearLayout
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="horizontal"
+    android:gravity="center"
+    android:paddingEnd="16dp"
+    android:paddingStart="16dp">
+
+    <Switch
+        android:id="@+id/switch_action_button"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:textOn="ON"
+        android:textOff="OFF"
+        android:showText="true"
+        android:scaleX="1.1"
+        android:scaleY="1.1"
+        android:textSize="16sp"
+        android:padding="8dp"/>
+
+</LinearLayout>
