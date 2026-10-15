@@ -13,11 +13,13 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.MenuInflater;
+import android.view.View;
 import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.Switch;
@@ -41,16 +43,27 @@ import static net.typeblog.socks.util.Constants.*;
 public class ProfileFragment extends PreferenceFragmentCompat implements Preference.OnPreferenceClickListener, Preference.OnPreferenceChangeListener,
         CompoundButton.OnCheckedChangeListener {
     private static final int REQ_POST_NOTIFICATIONS = 100;
+    private static final int REQ_VPN_PREPARE = 101;
     private static final long STATE_UPDATE_INTERVAL_MS = 1000;
+    // checkState() disables the switch until the state is known. Resolve that quickly on
+    // the first tick so the switch is not dead to the touch right after the app opens;
+    // steady-state polling stays at STATE_UPDATE_INTERVAL_MS.
+    private static final long STATE_FIRST_UPDATE_DELAY_MS = 150;
+    // A start/stop that never reports back must not leave the switch disabled forever.
+    private static final long PENDING_STATE_TIMEOUT_MS = 20000;
+    private static final String PROXY_TYPE_HTTP = "HTTP";
+    private static final int DEFAULT_PORT_HTTP = 8080;
+    private static final int DEFAULT_PORT_SOCKS5 = 1080;
 
     private ProfileManager mManager;
     private Profile mProfile;
 
     private WeakReference<Switch> mSwitchRef;
     private Handler mStateHandler;
-    private Runnable mStateRunnable;
+    private SafeStateUpdateRunnable mStateRunnable;
     private boolean mRunning = false;
     private boolean mStarting = false, mStopping = false;
+    private long mPendingSince = 0;
     private boolean mBound = false;
     private final ServiceConnection mConnection = new ServiceConnection() {
         @Override
@@ -70,14 +83,16 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
 
         @Override
         public void onServiceDisconnected(ComponentName p1) {
+            // Only called when the :vpn process dies. The binding itself stays
+            // registered and the system reconnects it, so mBound must stay true or the
+            // connection is never unbound (leak) and checkState() binds a second time.
             mBinder = null;
-            mBound = false;
         }
     };
 
     private IVpnService mBinder;
 
-    private ListPreference mPrefProfile, mPrefRoutes;
+    private ListPreference mPrefProfile, mPrefRoutes, mPrefProxyType;
     private EditTextPreference mPrefServer, mPrefPort, mPrefUsername, mPrefPassword,
             mPrefDns, mPrefDnsPort, mPrefAppList, mPrefUDPGW;
     private CheckBoxPreference mPrefUserpw, mPrefPerApp, mPrefAppBypass, mPrefIPv6, mPrefUDP, mPrefAuto;
@@ -94,6 +109,7 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setHasOptionsMenu(true);
+        mStateHandler = new Handler(Looper.getMainLooper());
     }
 
     @Override
@@ -102,16 +118,19 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
         inflater.inflate(R.menu.main, menu);
 
         MenuItem s = menu.findItem(R.id.switch_main);
-        Switch switchBtn = s.getActionView().findViewById(R.id.switch_action_button);
+        View actionView = s != null ? s.getActionView() : null;
+        if (actionView == null) {
+            return;
+        }
+
+        Switch switchBtn = actionView.findViewById(R.id.switch_action_button);
         mSwitchRef = new WeakReference<>(switchBtn);
         switchBtn.setOnCheckedChangeListener(this);
 
-        mStateHandler = new Handler(Looper.getMainLooper());
-        mStateRunnable = new SafeStateUpdateRunnable();
-        // Remove any existing callbacks before posting new one
-        mStateHandler.removeCallbacks(mStateRunnable);
-        mStateHandler.postDelayed(mStateRunnable, STATE_UPDATE_INTERVAL_MS);
         checkState();
+        // The menu may be created after onResume, in which case polling is already
+        // running; restarting it here is harmless and covers the reverse order too.
+        startStatePolling();
     }
 
     @Override
@@ -129,24 +148,59 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
     }
 
     @Override
+    public void onResume() {
+        super.onResume();
+        startStatePolling();
+
+        // Refresh right away when the binder is still live, so returning to the app
+        // does not show a stale switch for a whole poll interval.
+        if (mBinder != null) {
+            updateState();
+        }
+    }
+
+    @Override
     public void onPause() {
         super.onPause();
-        if (mStateHandler != null && mStateRunnable != null) {
-            mStateHandler.removeCallbacks(mStateRunnable);
-            if (mStateRunnable instanceof SafeStateUpdateRunnable) {
-                ((SafeStateUpdateRunnable) mStateRunnable).cancel();
-            }
+        stopStatePolling();
+    }
+
+    // Each start creates a fresh runnable: the cancelled flag is per-instance, so a
+    // pause can never permanently kill polling for the rest of the fragment's life.
+    private void startStatePolling() {
+        if (mStateHandler == null) {
+            return;
         }
+
+        stopStatePolling();
+        mStateRunnable = new SafeStateUpdateRunnable();
+        mStateHandler.postDelayed(mStateRunnable, STATE_FIRST_UPDATE_DELAY_MS);
+    }
+
+    private void stopStatePolling() {
+        if (mStateRunnable == null) {
+            return;
+        }
+
+        if (mStateHandler != null) {
+            mStateHandler.removeCallbacks(mStateRunnable);
+        }
+        // Guards against an instance already dispatched to the looper.
+        mStateRunnable.cancel();
+        mStateRunnable = null;
+    }
+
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
+        stopStatePolling();
+        mStateHandler = null;
     }
 
     @Override
     public void onDestroyView() {
         super.onDestroyView();
-        if (mStateHandler != null && mStateRunnable != null) {
-            mStateHandler.removeCallbacks(mStateRunnable);
-            mStateHandler = null;
-            mStateRunnable = null;
-        }
+        stopStatePolling();
 
         if (mBound) {
             try {
@@ -167,16 +221,16 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
 
         @Override
         public void run() {
-            if (cancelled) {
+            if (cancelled || isDetached()) {
                 return;
             }
 
-            Switch switchBtn = mSwitchRef.get();
-            if (switchBtn == null || isDetached()) {
-                return;
+            // The switch only exists once the options menu has been created; keep
+            // polling until then instead of stopping for good.
+            if (getSwitch() != null) {
+                updateState();
             }
 
-            updateState();
             if (mStateHandler != null && !cancelled) {
                 mStateHandler.postDelayed(this, STATE_UPDATE_INTERVAL_MS);
             }
@@ -200,6 +254,22 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
             mProfile = mManager.getProfile(name);
             mManager.switchDefault(name);
             reload();
+            return true;
+        } else if (p == mPrefProxyType) {
+            String newType = newValue.toString();
+            // Read the outgoing type first: it tells us which default was in effect, so
+            // a port the user chose themselves is never silently replaced.
+            int previousDefaultPort = defaultPortFor(mProfile.getProxyType());
+
+            mProfile.setProxyType(newType);
+            resetListN(mPrefProxyType, newValue);
+
+            if (mProfile.getPort() == previousDefaultPort) {
+                int port = defaultPortFor(newType);
+                mProfile.setPort(port);
+                mPrefPort.setText(String.valueOf(port));
+                resetTextN(mPrefPort, String.valueOf(port));
+            }
             return true;
         } else if (p == mPrefServer) {
             String server = newValue.toString().trim();
@@ -290,6 +360,10 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
         }
     }
 
+    private static int defaultPortFor(String proxyType) {
+        return PROXY_TYPE_HTTP.equals(proxyType) ? DEFAULT_PORT_HTTP : DEFAULT_PORT_SOCKS5;
+    }
+
     private Integer parsePort(String value) {
         try {
             int port = Integer.parseInt(value.trim());
@@ -354,10 +428,27 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
     public void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
 
-        if (resultCode == -1) {
-            Utility.startVpn(requireActivity(), mProfile);
-            checkState();
+        if (requestCode != REQ_VPN_PREPARE) {
+            return;
         }
+
+        if (resultCode == Activity.RESULT_OK) {
+            startPreparedVpn();
+        } else {
+            // Consent dialog dismissed: nothing is starting, so release the switch now
+            // instead of leaving it disabled until the pending-state timeout.
+            mStarting = false;
+            setSwitchChecked(false);
+            Switch switchBtn = getSwitch();
+            if (switchBtn != null) {
+                switchBtn.setEnabled(true);
+            }
+        }
+    }
+
+    private void startPreparedVpn() {
+        Utility.startVpn(requireActivity(), mProfile);
+        checkState();
     }
 
     @Override
@@ -378,6 +469,7 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
         mPrefProfile = (ListPreference) findPreference(PREF_PROFILE);
         mPrefServer = (EditTextPreference) findPreference(PREF_SERVER_IP);
         mPrefPort = (EditTextPreference) findPreference(PREF_SERVER_PORT);
+        mPrefProxyType = (ListPreference) findPreference("proxy_type");
         mPrefUserpw = (CheckBoxPreference) findPreference(PREF_AUTH_USERPW);
         mPrefUsername = (EditTextPreference) findPreference(PREF_AUTH_USERNAME);
         mPrefPassword = (EditTextPreference) findPreference(PREF_AUTH_PASSWORD);
@@ -395,6 +487,7 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
         mPrefProfile.setOnPreferenceChangeListener(this);
         mPrefServer.setOnPreferenceChangeListener(this);
         mPrefPort.setOnPreferenceChangeListener(this);
+        mPrefProxyType.setOnPreferenceChangeListener(this);
         mPrefUserpw.setOnPreferenceChangeListener(this);
         mPrefUsername.setOnPreferenceChangeListener(this);
         mPrefPassword.setOnPreferenceChangeListener(this);
@@ -420,6 +513,10 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
         mPrefProfile.setValue(mProfile.getName());
         mPrefRoutes.setValue(mProfile.getRoute());
         resetList(mPrefProfile, mPrefRoutes);
+
+        String proxyType = mProfile.getProxyType();
+        mPrefProxyType.setValue(proxyType);
+        mPrefProxyType.setSummary(proxyType);
 
         mPrefUserpw.setChecked(mProfile.isUserPw());
         mPrefPerApp.setChecked(mProfile.isPerApp());
@@ -515,16 +612,22 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
                 .create().show();
     }
 
+    private Switch getSwitch() {
+        return mSwitchRef == null ? null : mSwitchRef.get();
+    }
+
     private void checkState() {
         mRunning = false;
-        Switch switchBtn = mSwitchRef.get();
-        if (switchBtn == null) {
-            return;
-        }
-        switchBtn.setEnabled(false);
-        switchBtn.setOnCheckedChangeListener(null);
 
-        if (mBinder == null) {
+        // Disabled only until the next poll re-evaluates the real state; binding must
+        // happen regardless of whether the switch view exists yet.
+        Switch switchBtn = getSwitch();
+        if (switchBtn != null) {
+            switchBtn.setEnabled(false);
+            switchBtn.setOnCheckedChangeListener(null);
+        }
+
+        if (mBinder == null && !mBound) {
             try {
                 Activity activity = requireActivity();
                 if (activity != null) {
@@ -556,11 +659,22 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
             }
         }
 
-        Switch switchBtn = mSwitchRef.get();
+        Switch switchBtn = getSwitch();
         if (switchBtn == null) {
             return;
         }
 
+        // A start or stop that never completes (native process failed to come up,
+        // service killed) must not keep the switch disabled indefinitely.
+        if ((mStarting || mStopping)
+                && SystemClock.elapsedRealtime() - mPendingSince > PENDING_STATE_TIMEOUT_MS) {
+            mStarting = false;
+            mStopping = false;
+        }
+
+        // Detach first: setChecked() would otherwise fire onCheckedChanged and make the
+        // poll itself request a start or stop whenever the state changed on its own.
+        switchBtn.setOnCheckedChangeListener(null);
         switchBtn.setChecked(mRunning);
 
         if ((!mStarting && !mStopping) || (mStarting && mRunning) || (mStopping && !mRunning)) {
@@ -580,6 +694,7 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
 
     private void startVpn() {
         mStarting = true;
+        mPendingSince = SystemClock.elapsedRealtime();
         try {
             Activity activity = requireActivity();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
@@ -592,9 +707,9 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
             Intent i = VpnService.prepare(activity);
 
             if (i != null) {
-                startActivityForResult(i, 0);
+                startActivityForResult(i, REQ_VPN_PREPARE);
             } else {
-                onActivityResult(0, -1, null);
+                startPreparedVpn();
             }
         } catch (IllegalStateException e) {
             mStarting = false;
@@ -602,7 +717,7 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
     }
 
     private void setSwitchChecked(boolean checked) {
-        Switch switchBtn = mSwitchRef.get();
+        Switch switchBtn = getSwitch();
         if (switchBtn == null) {
             return;
         }
@@ -616,6 +731,7 @@ public class ProfileFragment extends PreferenceFragmentCompat implements Prefere
             return;
 
         mStopping = true;
+        mPendingSince = SystemClock.elapsedRealtime();
 
         try {
             mBinder.stop();

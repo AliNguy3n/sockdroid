@@ -1,8 +1,9 @@
 add_executable(badvpn-tun2socks
     tun2socks.c
+    tun2socks_proxy.c
     SocksUdpGwClient.c
 )
-target_link_libraries(badvpn-tun2socks system flow tuntap lwip socksclient udpgw_client)
+target_link_libraries(badvpn-tun2socks system flow tuntap lwip socksclient httpclient proxyclient udpgw_client)
 
 install(
     TARGETS badvpn-tun2socks

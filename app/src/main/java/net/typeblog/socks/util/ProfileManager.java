@@ -17,8 +17,19 @@ public class ProfileManager {
     private final Object mPrefsLock = new Object();
 
     public ProfileManager(Context context) {
+        this(context, false);
+    }
+
+    /**
+     * @param fromOtherProcess true when reading from the {@code :vpn} process. The UI
+     *     process writes the file, and without MODE_MULTI_PROCESS a long-lived :vpn
+     *     process would keep serving the copy it first loaded.
+     */
+    @SuppressWarnings("deprecation")
+    public ProfileManager(Context context, boolean fromOtherProcess) {
         mContext = context;
-        mPref = mContext.getSharedPreferences(PREF, Context.MODE_PRIVATE);
+        mPref = mContext.getSharedPreferences(PREF,
+                fromOtherProcess ? Context.MODE_MULTI_PROCESS : Context.MODE_PRIVATE);
     }
 
     private List<String> getProfileList() {

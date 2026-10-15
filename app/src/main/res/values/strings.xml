@@ -1,12 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <string name="app_name">SocksDroid</string>
+    <string name="app_name">SocksDroid(MOD by Ali)</string>
 
     <string name="profile">Profile</string>
     <string name="prof_default">Default</string>
 
     <string name="connection">Connection</string>
+    <string name="proxy_type">Proxy Type</string>
     <string name="server_ip">Server IP</string>
     <string name="server_port">Server Port</string>
     <string name="ipv6_proxy">IPv6</string>
@@ -48,5 +49,16 @@
     <string name="notify_title">SOCKS5 proxy activated</string>
     <string name="notify_msg">Connected to %s</string>
     <string name="channel_name">Proxy active</string>
+    <string name="channel_status_name">VPN status</string>
+    <string name="notify_stopped_title">Proxy VPN stopped</string>
+    <string name="err_vpn_config">Invalid profile configuration</string>
+    <string name="err_vpn_native">Native library is missing</string>
+    <string name="err_vpn_permission">VPN permission has not been granted</string>
+    <string name="err_vpn_establish">Could not create the VPN interface</string>
+    <string name="err_vpn_pdnsd">Could not start the DNS forwarder (pdnsd)</string>
+    <string name="err_vpn_tun2socks">Could not start tun2socks</string>
+    <string name="err_vpn_sendfd">Could not hand the VPN interface to tun2socks</string>
+    <string name="err_vpn_process_died">A native process kept crashing</string>
+    <string name="err_vpn_revoked">VPN permission was revoked</string>
 
 </resources>

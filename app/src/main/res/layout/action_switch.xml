@@ -7,16 +7,12 @@
     android:paddingEnd="16dp"
     android:paddingStart="16dp">
 
-    <Switch
+    <net.typeblog.socks.iOSSwitch
         android:id="@+id/switch_action_button"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:textOn="ON"
-        android:textOff="OFF"
-        android:showText="true"
-        android:scaleX="1.1"
-        android:scaleY="1.1"
-        android:textSize="16sp"
-        android:padding="8dp"/>
+        android:track="@drawable/switch_track_selector"
+        android:thumb="@drawable/switch_thumb_ios" />
 
 </LinearLayout>
+

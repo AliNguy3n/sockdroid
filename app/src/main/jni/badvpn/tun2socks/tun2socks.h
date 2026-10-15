@@ -30,6 +30,9 @@
 // size of temporary buffer for passing data from the SOCKS server to TCP for sending
 #define CLIENT_SOCKS_RECV_BUF_SIZE 8192
 
+// time allowed for connecting to the proxy and completing its handshake
+#define CLIENT_HANDSHAKE_TIMEOUT_MS 30000
+
 // maximum number of udpgw connections
 #define DEFAULT_UDPGW_MAX_CONNECTIONS 256
 

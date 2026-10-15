@@ -9,4 +9,14 @@
         <item>all</item>
         <item>chn</item>
     </string-array>
+
+    <string-array name="proxy_types" translatable="false">
+        <item>SOCKS5</item>
+        <item>HTTP</item>
+    </string-array>
+
+    <string-array name="proxy_types_values" translatable="false">
+        <item>SOCKS5</item>
+        <item>HTTP</item>
+    </string-array>
 </resources>

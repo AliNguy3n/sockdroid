@@ -55,6 +55,7 @@
 #include <system/BNetwork.h>
 #include <flow/SinglePacketBuffer.h>
 #include <socksclient/BSocksClient.h>
+#include <proxyclient/ProxyClient.h>
 #include <tuntap/BTap.h>
 #include <lwip/init.h>
 #include <lwip/tcp_impl.h>
@@ -67,6 +68,7 @@
 #endif
 
 #include <tun2socks/tun2socks.h>
+#include <tun2socks/tun2socks_proxy.h>
 
 #include <generated/blog_channel_tun2socks.h>
 
@@ -77,6 +79,12 @@
 #include <sys/prctl.h>
 #include <sys/un.h>
 #include <structure/BAVL.h>
+#include <system/BTime.h>
+
+// DNS gateway NAT entries older than this are assumed to have no reply coming. Resolvers
+// give up and retry well before this, so expiring them only drops entries nobody waits on.
+#define DNS_CONNECTION_TTL_MS 30000
+#define DNS_CONNECTION_SWEEP_INTERVAL_MS 10000
 
 BAVL connections_tree;
 typedef struct {
@@ -84,8 +92,11 @@ typedef struct {
     BAddr remote_addr;
     uint16_t port;
     int count;
+    btime_t last_used;
     BAVLNode connections_tree_node;
 } Connection;
+
+static btime_t connections_last_sweep;
 
 static int conaddr_comparator (void *unused, uint16_t *v1, uint16_t *v2)
 {
@@ -114,18 +125,56 @@ static void remove_connection (Connection *con)
     }
 }
 
+// Entries are only removed when a reply comes back, so queries that never get one
+// (upstream timeout, network change) would otherwise accumulate for the life of the
+// process. Called from insert_connection(), i.e. only while DNS traffic is flowing.
+static void expire_connections (btime_t now)
+{
+    if (now - connections_last_sweep < DNS_CONNECTION_SWEEP_INTERVAL_MS) {
+        return;
+    }
+    connections_last_sweep = now;
+
+    BAVLNode *node = BAVL_GetFirst(&connections_tree);
+    while (node) {
+        BAVLNode *next = BAVL_GetNext(&connections_tree, node);
+        Connection *con = UPPER_OBJECT(node, Connection, connections_tree_node);
+        if (now - con->last_used > DNS_CONNECTION_TTL_MS) {
+            BAVL_Remove(&connections_tree, &con->connections_tree_node);
+            free(con);
+        }
+        node = next;
+    }
+}
+
 static void insert_connection (BAddr local_addr, BAddr remote_addr, uint16_t port)
 {
+   btime_t now = btime_gettime();
+   expire_connections(now);
+
    Connection * con = find_connection(port);
    if (con != NULL)
+   {
+       // The port is keyed alone, so a reused port may now belong to a query for a
+       // different server. Replies must carry the address of the latest query, or the
+       // resolver drops them as coming from the wrong source.
+       con->local_addr = local_addr;
+       con->remote_addr = remote_addr;
        con->count += 1;
+       con->last_used = now;
+   }
    else
    {
        Connection * tmp = (Connection *)malloc(sizeof(Connection));
+       if (!tmp) {
+           BLog(BLOG_ERROR, "DNS: malloc failed");
+           return;
+       }
        tmp->local_addr = local_addr;
        tmp->remote_addr = remote_addr;
        tmp->port = port;
        tmp->count = 1;
+       tmp->last_used = now;
        BAVL_Insert(&connections_tree, &tmp->connections_tree_node, NULL);
    }
 }
@@ -135,6 +184,7 @@ static void free_connections()
     while (!BAVL_IsEmpty(&connections_tree)) {
         Connection *con = UPPER_OBJECT(BAVL_GetLast(&connections_tree), Connection, connections_tree_node);
         BAVL_Remove(&connections_tree, &con->connections_tree_node);
+        free(con);
     }
 }
 
@@ -185,6 +235,7 @@ struct {
     char *netif_netmask;
     char *netif_ip6addr;
     char *socks_server_addr;
+    char *proxy_type;
     char *username;
     char *password;
     char *password_file;
@@ -217,7 +268,7 @@ struct tcp_client {
     uint8_t buf[TCP_WND];
     int buf_used;
     char *socks_username;
-    BSocksClient socks_client;
+    ProxyClient socks_client;
     int socks_up;
     int socks_closed;
     StreamPassInterface *socks_send_if;
@@ -227,6 +278,7 @@ struct tcp_client {
     int socks_recv_buf_sent;
     int socks_recv_waiting;
     int socks_recv_tcp_pending;
+    BTimer handshake_timer;
 };
 
 // IP address of netif
@@ -247,6 +299,9 @@ uint8_t *password_file_contents;
 // SOCKS authentication information
 struct BSocksClient_auth_info socks_auth_info[2];
 size_t socks_num_auth_info;
+
+// which proxy protocol to speak to socks_server_addr
+ProxyType proxy_type;
 
 // remote udpgw server addr, if provided
 BAddr udpgw_remote_server_addr;
@@ -332,6 +387,7 @@ static void client_dealloc (struct tcp_client *client);
 static void client_err_func (void *arg, err_t err);
 static err_t client_recv_func (void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err);
 static void client_socks_handler (struct tcp_client *client, int event);
+static void client_handshake_timeout_handler (struct tcp_client *client);
 static void client_send_to_socks (struct tcp_client *client);
 static void client_socks_send_handler_done (struct tcp_client *client, int data_len);
 static void client_socks_recv_initiate (struct tcp_client *client);
@@ -728,6 +784,7 @@ void print_help (const char *name)
         "        --netif-ipaddr <ipaddr>\n"
         "        --netif-netmask <ipnetmask>\n"
         "        --socks-server-addr <addr>\n"
+        "        [--proxy-type socks5|http]\n"
         "        [--netif-ip6addr <addr>]\n"
         "        [--username <username>]\n"
         "        [--password <password>]\n"
@@ -781,6 +838,7 @@ int parse_arguments (int argc, char *argv[])
     options.netif_netmask = NULL;
     options.netif_ip6addr = NULL;
     options.socks_server_addr = NULL;
+    options.proxy_type = NULL;
     options.username = NULL;
     options.password = NULL;
     options.password_file = NULL;
@@ -958,6 +1016,14 @@ int parse_arguments (int argc, char *argv[])
             options.socks_server_addr = argv[i + 1];
             i++;
         }
+        else if (!strcmp(arg, "--proxy-type")) {
+            if (1 >= argc - i) {
+                fprintf(stderr, "%s: requires an argument\n", arg);
+                return 0;
+            }
+            options.proxy_type = argv[i + 1];
+            i++;
+        }
         else if (!strcmp(arg, "--username")) {
             if (1 >= argc - i) {
                 fprintf(stderr, "%s: requires an argument\n", arg);
@@ -1111,6 +1177,12 @@ int process_arguments (void)
     // resolve SOCKS server address
     if (!BAddr_Parse2(&socks_server_addr, options.socks_server_addr, NULL, 0, 0)) {
         BLog(BLOG_ERROR, "socks server addr: BAddr_Parse2 failed");
+        return 0;
+    }
+
+    // resolve proxy type
+    if (!parse_proxy_type(options.proxy_type, &proxy_type)) {
+        BLog(BLOG_ERROR, "proxy type: unknown value '%s'", options.proxy_type);
         return 0;
     }
 
@@ -1764,10 +1836,13 @@ err_t listener_accept_func (void *arg, struct tcp_pcb *newpcb, err_t err)
         socks_auth_info[1].password.username_len = strlen(client->socks_username);
     }
 
-    // init SOCKS
-    if (!BSocksClient_Init(&client->socks_client, socks_server_addr, socks_auth_info, socks_num_auth_info,
-                           addr, (BSocksClient_handler)client_socks_handler, client, &ss)) {
-        BLog(BLOG_ERROR, "listener accept: BSocksClient_Init failed");
+    // init proxy client (SOCKS5 or HTTP CONNECT)
+    if (!ProxyClient_Init(&client->socks_client, proxy_type, socks_server_addr,
+                          socks_auth_info, socks_num_auth_info,
+                          client->socks_username ? client->socks_username : options.username,
+                          options.password,
+                          addr, (ProxyClient_handler)client_socks_handler, client, &ss)) {
+        BLog(BLOG_ERROR, "listener accept: ProxyClient_Init failed");
         goto fail1;
     }
 
@@ -1804,6 +1879,11 @@ err_t listener_accept_func (void *arg, struct tcp_pcb *newpcb, err_t err)
     // set SOCKS not up, not closed
     client->socks_up = 0;
     client->socks_closed = 0;
+
+    // bound the proxy handshake; a proxy that never answers would otherwise pin the
+    // pcb and buffers forever and slowly exhaust MEMP_NUM_TCP_PCB
+    BTimer_Init(&client->handshake_timer, CLIENT_HANDSHAKE_TIMEOUT_MS, (BTimer_handler)client_handshake_timeout_handler, client);
+    BReactor_SetTimer(&ss, &client->handshake_timer);
 
     client_log(client, BLOG_INFO, "accepted");
 
@@ -1895,7 +1975,8 @@ void client_free_socks (struct tcp_client *client)
     }
 
     // free SOCKS
-    BSocksClient_Free(&client->socks_client);
+    BReactor_RemoveTimer(&ss, &client->handshake_timer);
+    ProxyClient_Free(&client->socks_client);
 
     // set SOCKS closed
     client->socks_closed = 1;
@@ -1934,7 +2015,8 @@ void client_murder (struct tcp_client *client)
     // free SOCKS
     if (!client->socks_closed) {
         // free SOCKS
-        BSocksClient_Free(&client->socks_client);
+        BReactor_RemoveTimer(&ss, &client->handshake_timer);
+        ProxyClient_Free(&client->socks_client);
 
         // set SOCKS closed
         client->socks_closed = 1;
@@ -2021,28 +2103,41 @@ err_t client_recv_func (void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t e
     return ERR_OK;
 }
 
+void client_handshake_timeout_handler (struct tcp_client *client)
+{
+    ASSERT(!client->socks_closed)
+    ASSERT(!client->socks_up)
+
+    client_log(client, BLOG_INFO, "SOCKS handshake timed out");
+
+    // same teardown as a proxy error before the tunnel came up
+    client_free_socks(client);
+}
+
 void client_socks_handler (struct tcp_client *client, int event)
 {
     ASSERT(!client->socks_closed)
 
     switch (event) {
-        case BSOCKSCLIENT_EVENT_ERROR: {
+        case PROXYCLIENT_EVENT_ERROR: {
             client_log(client, BLOG_INFO, "SOCKS error");
 
             client_free_socks(client);
         } break;
 
-        case BSOCKSCLIENT_EVENT_UP: {
+        case PROXYCLIENT_EVENT_UP: {
             ASSERT(!client->socks_up)
 
             client_log(client, BLOG_INFO, "SOCKS up");
 
+            BReactor_RemoveTimer(&ss, &client->handshake_timer);
+
             // init sending
-            client->socks_send_if = BSocksClient_GetSendInterface(&client->socks_client);
+            client->socks_send_if = ProxyClient_GetSendInterface(&client->socks_client);
             StreamPassInterface_Sender_Init(client->socks_send_if, (StreamPassInterface_handler_done)client_socks_send_handler_done, client);
 
             // init receiving
-            client->socks_recv_if = BSocksClient_GetRecvInterface(&client->socks_client);
+            client->socks_recv_if = ProxyClient_GetRecvInterface(&client->socks_client);
             StreamRecvInterface_Receiver_Init(client->socks_recv_if, (StreamRecvInterface_handler_done)client_socks_recv_handler_done, client);
             client->socks_recv_buf_used = -1;
             client->socks_recv_tcp_pending = 0;
@@ -2064,7 +2159,7 @@ void client_socks_handler (struct tcp_client *client, int event)
             }
         } break;
 
-        case BSOCKSCLIENT_EVENT_ERROR_CLOSED: {
+        case PROXYCLIENT_EVENT_ERROR_CLOSED: {
             ASSERT(client->socks_up)
 
             client_log(client, BLOG_INFO, "SOCKS closed");

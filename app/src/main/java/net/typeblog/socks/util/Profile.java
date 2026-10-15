@@ -2,21 +2,11 @@ package net.typeblog.socks.util;
 
 import android.content.SharedPreferences;
 import android.util.Log;
-import android.os.Handler;
-import android.os.Looper;
-
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 import static net.typeblog.socks.util.Constants.*;
 
 public class Profile {
     private static final String TAG = Profile.class.getSimpleName();
-    private static final ExecutorService WRITE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "ProfilePrefWriter");
-        t.setDaemon(true);
-        return t;
-    });
 
     private final SharedPreferences mPref;
     private final String mName;
@@ -37,7 +27,7 @@ public class Profile {
     }
 
     public void setServer(String server) {
-        asyncApply(editor -> editor.putString(key("server"), server));
+        applyEdit(editor -> editor.putString(key("server"), server));
     }
 
     public int getPort() {
@@ -45,7 +35,15 @@ public class Profile {
     }
 
     public void setPort(int port) {
-        asyncApply(editor -> editor.putInt(key("port"), port));
+        applyEdit(editor -> editor.putInt(key("port"), port));
+    }
+
+    public String getProxyType() {
+        return mPref.getString(key("proxy_type"), "SOCKS5");
+    }
+
+    public void setProxyType(String type) {
+        applyEdit(editor -> editor.putString(key("proxy_type"), type));
     }
 
     public boolean isUserPw() {
@@ -53,7 +51,7 @@ public class Profile {
     }
 
     public void setIsUserpw(boolean is) {
-        asyncApply(editor -> editor.putBoolean(key("userpw"), is));
+        applyEdit(editor -> editor.putBoolean(key("userpw"), is));
     }
 
     public String getUsername() {
@@ -61,7 +59,7 @@ public class Profile {
     }
 
     public void setUsername(String username) {
-        asyncApply(editor -> editor.putString(key("username"), username));
+        applyEdit(editor -> editor.putString(key("username"), username));
     }
 
     public String getPassword() {
@@ -69,7 +67,7 @@ public class Profile {
     }
 
     public void setPassword(String password) {
-        asyncApply(editor -> editor.putString(key("password"), password));
+        applyEdit(editor -> editor.putString(key("password"), password));
     }
 
     public String getRoute() {
@@ -77,7 +75,7 @@ public class Profile {
     }
 
     public void setRoute(String route) {
-        asyncApply(editor -> editor.putString(key("route"), route));
+        applyEdit(editor -> editor.putString(key("route"), route));
     }
 
     public String getDns() {
@@ -85,7 +83,7 @@ public class Profile {
     }
 
     public void setDns(String dns) {
-        asyncApply(editor -> editor.putString(key("dns"), dns));
+        applyEdit(editor -> editor.putString(key("dns"), dns));
     }
 
     public int getDnsPort() {
@@ -93,7 +91,7 @@ public class Profile {
     }
 
     public void setDnsPort(int port) {
-        asyncApply(editor -> editor.putInt(key("dns_port"), port));
+        applyEdit(editor -> editor.putInt(key("dns_port"), port));
     }
 
     public boolean isPerApp() {
@@ -101,7 +99,7 @@ public class Profile {
     }
 
     public void setIsPerApp(boolean is) {
-        asyncApply(editor -> editor.putBoolean(key("perapp"), is));
+        applyEdit(editor -> editor.putBoolean(key("perapp"), is));
     }
 
     public boolean isBypassApp() {
@@ -109,7 +107,7 @@ public class Profile {
     }
 
     public void setIsBypassApp(boolean is) {
-        asyncApply(editor -> editor.putBoolean(key("appbypass"), is));
+        applyEdit(editor -> editor.putBoolean(key("appbypass"), is));
     }
 
     public String getAppList() {
@@ -117,7 +115,7 @@ public class Profile {
     }
 
     public void setAppList(String list) {
-        asyncApply(editor -> editor.putString(key("applist"), list));
+        applyEdit(editor -> editor.putString(key("applist"), list));
     }
 
     public boolean hasIPv6() {
@@ -125,7 +123,7 @@ public class Profile {
     }
 
     public void setHasIPv6(boolean has) {
-        asyncApply(editor -> editor.putBoolean(key("ipv6"), has));
+        applyEdit(editor -> editor.putBoolean(key("ipv6"), has));
     }
 
     public boolean hasUDP() {
@@ -133,7 +131,7 @@ public class Profile {
     }
 
     public void setHasUDP(boolean has) {
-        asyncApply(editor -> editor.putBoolean(key("udp"), has));
+        applyEdit(editor -> editor.putBoolean(key("udp"), has));
     }
 
     public String getUDPGW() {
@@ -141,7 +139,7 @@ public class Profile {
     }
 
     public void setUDPGW(String gw) {
-        asyncApply(editor -> editor.putString(key("udpgw"), gw));
+        applyEdit(editor -> editor.putString(key("udpgw"), gw));
     }
 
     public boolean autoConnect() {
@@ -149,13 +147,14 @@ public class Profile {
     }
 
     public void setAutoConnect(boolean auto) {
-        asyncApply(editor -> editor.putBoolean(key("auto"), auto));
+        applyEdit(editor -> editor.putBoolean(key("auto"), auto));
     }
 
     void delete() {
-        asyncApply(editor -> editor
+        applyEdit(editor -> editor
                 .remove(key("server"))
                 .remove(key("port"))
+                .remove(key("proxy_type"))
                 .remove(key("userpw"))
                 .remove(key("username"))
                 .remove(key("password"))
@@ -171,16 +170,18 @@ public class Profile {
                 .remove(key("auto")));
     }
 
-    private void asyncApply(EditorAction action) {
-        WRITE_EXECUTOR.execute(() -> {
-            try {
-                SharedPreferences.Editor editor = mPref.edit();
-                action.apply(editor);
-                editor.apply();
-            } catch (Exception e) {
-                Log.e(TAG, "Error writing profile preference", e);
-            }
-        });
+    // Applied on the calling thread on purpose. SharedPreferences.apply() already
+    // updates the in-memory map synchronously and only the disk write is deferred, so
+    // this keeps read-your-writes. Pushing the apply() call itself onto another thread
+    // broke that: starting the VPN right after editing a field could read stale values.
+    private void applyEdit(EditorAction action) {
+        try {
+            SharedPreferences.Editor editor = mPref.edit();
+            action.apply(editor);
+            editor.apply();
+        } catch (Exception e) {
+            Log.e(TAG, "Error writing profile preference", e);
+        }
     }
 
     @FunctionalInterface

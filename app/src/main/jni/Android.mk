@@ -84,7 +84,9 @@ LOCAL_C_INCLUDES:= \
         $(LOCAL_PATH)/badvpn/lwip/src/include/ipv6 \
         $(LOCAL_PATH)/badvpn/lwip/src/include \
         $(LOCAL_PATH)/badvpn/lwip/custom \
-        $(LOCAL_PATH)/badvpn/
+        $(LOCAL_PATH)/badvpn/ \
+        $(LOCAL_PATH)/badvpn/httpclient \
+        $(LOCAL_PATH)/badvpn/proxyclient
 
 TUN2SOCKS_SOURCES := \
         base/BLog_syslog.c \
@@ -108,6 +110,8 @@ TUN2SOCKS_SOURCES := \
         flow/PacketProtoEncoder.c \
         flow/PacketProtoDecoder.c \
         socksclient/BSocksClient.c \
+        httpclient/BHttpProxyClient.c \
+        proxyclient/ProxyClient.c \
         tuntap/BTap.c \
         lwip/src/core/timers.c \
         lwip/src/core/udp.c \
@@ -139,6 +143,7 @@ TUN2SOCKS_SOURCES := \
         lwip/src/core/ipv6/nd6.c \
         lwip/custom/sys.c \
         tun2socks/tun2socks.c \
+        tun2socks/tun2socks_proxy.c \
         base/DebugObject.c \
         base/BLog.c \
         base/BPending.c \

@@ -8,6 +8,13 @@
     <PreferenceCategory
         android:title="@string/connection">
 
+        <ListPreference
+            android:key="proxy_type"
+            android:title="@string/proxy_type"
+            android:entries="@array/proxy_types"
+            android:entryValues="@array/proxy_types_values"
+            android:defaultValue="SOCKS5"/>
+
         <EditTextPreference
             android:key="server_ip"
             android:title="@string/server_ip"
